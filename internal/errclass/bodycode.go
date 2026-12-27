@@ -69,7 +69,6 @@ func codeToInt(v any) int {
 	return 0
 }
 
-// smallInt parses a strictly 3-digit all-numeric string.
 func smallInt(s string) (int, bool) {
 	n := 0
 	for _, r := range s {
@@ -81,11 +80,6 @@ func smallInt(s string) (int, bool) {
 	return n, true
 }
 
-// statusToCode maps the Google-style status strings only when they are HTTP
-// statuses in their own right; "RESOURCE_EXHAUSTED" is 429 and "UNAVAILABLE"
-// is 503, so BodyErrorCode can surface a rate limit buried inside a wrapper
-// 5xx. The DECODE path (ClassifyDetail) uses the wider statusFromCodeAndStatus,
-// which also knows the non-429 Google statuses.
 func statusToCode(status string) int {
 	switch strings.ToUpper(strings.TrimSpace(status)) {
 	case "RESOURCE_EXHAUSTED":
@@ -99,9 +93,6 @@ func statusToCode(status string) int {
 	}
 }
 
-// rateLimitWrappedPhrases catch a non-429 response that still throttles.
-// Each is a provider's way of saying "this is a quota condition" in prose
-// while answering with a 5xx or a 2xx envelope.
 var rateLimitWrappedPhrases = []string{
 	"resource exhausted",
 	"resource_exhausted",
@@ -127,8 +118,9 @@ func LooksLikeRateLimitWrapped(body []byte) bool {
 // credit/quota budget rather than a transient throttle: OpenAI
 // "insufficient_quota", Anthropic "credit balance is too low", new-api family
 // gateways "insufficient_user_quota", DeepSeek "insufficient balance", a
-// command-code/bai "insufficient credits". The vocabulary matches the quota
-// rules the connection-rotation classifier already parks on.
+// command-code/bai "insufficient credits", AutoClaw "insufficient points".
+// The vocabulary matches the quota rules the connection-rotation classifier
+// already parks on.
 func LooksLikeCreditsExhausted(body string) bool {
 	return containsAny(strings.ToLower(body), creditsExhaustedPhrases)
 }
@@ -152,6 +144,8 @@ var creditsExhaustedPhrases = []string{
 	"insufficient_balance",
 	"insufficient credit",
 	"insufficient credit balance",
+	"insufficient points",
+	"insufficient_points",
 	"no remaining credits",
 	"payment required",
 	"quota exceeded",
@@ -218,7 +212,8 @@ func isCreditErrorCode(v any) bool {
 func LooksLikeCreditErrorCodeString(code string) bool {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "insufficient_user_quota", "insufficient_quota", "insufficient_balance",
-		"billing_hard_limit_reached", "credit_balance_too_low", "credit_balance_exhausted":
+		"billing_hard_limit_reached", "credit_balance_too_low", "credit_balance_exhausted",
+		"insufficient_points":
 		return true
 	}
 	return false

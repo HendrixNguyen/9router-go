@@ -138,7 +138,11 @@ describe('persona page, per-key scope', () => {
       await keyPicker.waitFor({ timeout: SLOW })
 
       // The created key is offered by name, which proves the view carries the
-      // key list the editor needs rather than rendering an empty picker.
+      // key list the editor needs rather than rendering an empty picker. The
+      // options arrive with the view's own keys fetch, after the select itself
+      // mounts, so wait for the option instead of counting it once: the select
+      // is visible with zero options until `api.getApiKeys()` resolves.
+      await keyPicker.locator('option', { hasText: 'e2e-persona-key' }).waitFor({ state: 'attached', timeout: SLOW })
       expect(await keyPicker.locator('option', { hasText: 'e2e-persona-key' }).count()).toBe(1)
     },
     SLOW,
@@ -152,7 +156,10 @@ describe('persona page, per-key scope', () => {
       await page.getByRole('button', { name: 'New preset' }).click()
       await page.locator('input[placeholder="Expert Coder"]').fill(PRESET_NAME)
       await page.locator('input[placeholder="expert-coder"]').fill('e2e-scoped-persona')
-      await page.locator('textarea').first().fill('E2E scoped persona prompt.')
+      // The preset modal's own textarea, addressed by label: the tester on the same
+      // page carries a second prompt field, and a positional locator would fill
+      // whichever comes first in the DOM.
+      await page.getByLabel('Preset prompt').fill('E2E scoped persona prompt.')
       await page.getByRole('button', { name: 'Save', exact: true }).click()
       // The modal closes on save, which is the signal the write landed.
       await page.getByRole('button', { name: 'Save', exact: true }).waitFor({ state: 'detached' })
@@ -197,7 +204,54 @@ describe('persona page, per-key scope', () => {
         .getByText('empty scope')
         .locator('xpath=ancestor::div[contains(@class,"rounded-[10px]")][1]')
       await globalColumn.waitFor({ timeout: SLOW })
-      expect(await globalColumn.getByText('not injected').count()).toBeGreaterThan(0)
+      expect(await globalColumn.getByText('NOT INJECTED').count()).toBeGreaterThan(0)
+    },
+    SLOW,
+  )
+  test(
+    'offers the model catalog as suggestions on every model-id input',
+    async () => {
+      // The datalist is page-level: one list, referenced by id from the
+      // single-bind modal, the per-key editor and the resolver check. The
+      // regression this pins is a catalog that loads but never reaches the
+      // inputs — the picker would be free text again, which no other gate
+      // renders.
+      await page.goto(`${app.baseURL}/dashboard/jailbreak`)
+      await page.waitForLoadState('domcontentloaded')
+
+      const datalist = page.locator('datalist#jailbreak-model-catalog')
+      // A datalist is hidden by design, so 'attached' rather than the default
+      // 'visible': the element exists in the DOM and feeds the inputs without
+      // ever painting.
+      await datalist.waitFor({ state: 'attached', timeout: SLOW })
+      // The static catalog ships with the binary, so a fresh gateway always
+      // has at least one id; this is the readiness signal for the fetch.
+      await datalist.locator('option').first().waitFor({ state: 'attached', timeout: SLOW })
+      // Exact value, not hasText: hasText is a substring match, and the
+      // catalog also carries deepseek/deepseek-v4-flash-vision-exp.
+      expect(await datalist.locator('option[value="deepseek/deepseek-v4-flash"]').count()).toBe(1)
+
+      // Each input keeps its own label, so the three locators cannot
+      // collapse onto one field the way a positional one would.
+      const perKeyInput = page.getByLabel('Model id for this key')
+      await perKeyInput.waitFor({ timeout: SLOW })
+      expect(await perKeyInput.getAttribute('list')).toBe('jailbreak-model-catalog')
+
+      const resolverInput = page.getByLabel('Model id to resolve')
+      await resolverInput.waitFor({ timeout: SLOW })
+      expect(await resolverInput.getAttribute('list')).toBe('jailbreak-model-catalog')
+
+      // The modal input only exists while the modal is open. The Add button is
+      // addressed by its position after the "Model bindings" heading rather than
+      // by accessible name: the icon ligature pollutes the name, and a bare
+      // "Add" is not unique on this page.
+      await page
+        .getByRole('heading', { name: /^Model bindings/ })
+        .locator('xpath=following::button[1]')
+        .click()
+      const modalInput = page.getByLabel('Model / provider / combo id')
+      await modalInput.waitFor({ timeout: SLOW })
+      expect(await modalInput.getAttribute('list')).toBe('jailbreak-model-catalog')
     },
     SLOW,
   )

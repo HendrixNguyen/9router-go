@@ -3,6 +3,8 @@
 package integration
 
 import (
+	"context"
+
 	"bufio"
 	"bytes"
 	"fmt"
@@ -51,7 +53,7 @@ func TestOpenCodeBridgeDoneBoundary_StrictClientParsesStream(t *testing.T) {
 	env := newEnv(t)
 	priority := 1
 	data := fmt.Sprintf(`{"apiKey":"public","baseUrl":%q}`, up.URL+"/inference/v1/chat/completions")
-	if err := env.Repo.CreateProviderConnectionFull("conn-bridge-done", "opencode", "apikey", "OpenCode", &priority, data); err != nil {
+	if err := env.Repo.CreateProviderConnectionFull(context.Background(), "conn-bridge-done", "opencode", "apikey", "OpenCode", &priority, data); err != nil {
 		t.Fatalf("create connection: %v", err)
 	}
 
@@ -130,7 +132,6 @@ func TestOpenCodeBridgeDoneBoundary_StrictClientParsesStream(t *testing.T) {
 	}
 }
 
-// jsonString encodes s as a JSON string literal (with quotes).
 func jsonString(t *testing.T, s string) string {
 	t.Helper()
 	b, err := json.Marshal(s)
@@ -140,8 +141,6 @@ func jsonString(t *testing.T, s string) string {
 	return string(b)
 }
 
-// sseEvents splits an SSE body into event payloads exactly as the OpenAI SDK
-// does: lines accumulate until a blank line, data values join with \n.
 func sseEvents(t *testing.T, body []byte) []string {
 	t.Helper()
 	var events []string

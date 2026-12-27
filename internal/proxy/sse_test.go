@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -113,6 +114,29 @@ func TestStreamWriterAndWriteChunk(t *testing.T) {
 	}
 }
 
+type failSSEFragmentWriter struct {
+	*httptest.ResponseRecorder
+	fragment string
+	err      error
+}
+
+func (w *failSSEFragmentWriter) Write(p []byte) (int, error) {
+	if string(p) == w.fragment {
+		return 0, w.err
+	}
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestSSECopyReturnsFinalFragmentWriteError(t *testing.T) {
+	fragment := `data: {"choices":[{"delta":{"content":"final"}}]}`
+	writeErr := errors.New("final fragment write failed")
+	w := &failSSEFragmentWriter{ResponseRecorder: httptest.NewRecorder(), fragment: fragment, err: writeErr}
+	input := "data: {\"choices\":[]}\n\n" + fragment
+	if err := SSECopy(w, strings.NewReader(input), nil, nil); !errors.Is(err, writeErr) {
+		t.Fatalf("SSECopy error = %v, want %v", err, writeErr)
+	}
+}
+
 type errorWriter struct{}
 
 func (ew *errorWriter) Write(p []byte) (n int, err error) {
@@ -134,10 +158,6 @@ func TestStreamWriterErrors(t *testing.T) {
 	}
 }
 
-// mockResponseWriter is written from the heartbeat goroutine while the test
-// reads it, so every field is behind a mutex. The embedded buffer cannot be
-// locked on its own, so writes are serialized through w and String reads
-// through a snapshot.
 type mockResponseWriter struct {
 	mu      sync.Mutex
 	buf     bytes.Buffer
@@ -146,8 +166,6 @@ type mockResponseWriter struct {
 	flushed bool
 }
 
-// String snapshots the buffer under the lock, so a test never reads a buffer
-// the heartbeat goroutine is appending to.
 func (m *mockResponseWriter) String() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -181,7 +199,6 @@ func (m *mockResponseWriter) Flush() {
 	m.flushed = true
 }
 
-// wasFlushed reports whether Flush was called at least once.
 func (m *mockResponseWriter) wasFlushed() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -235,6 +252,66 @@ func TestHeartbeatWriter_ClosesOnContextCancel(t *testing.T) {
 	_, err := hw.Write([]byte("after close"))
 	if err == nil {
 		t.Errorf("expected write error on closed writer, got nil")
+	}
+}
+
+// The Gemini native lane must heartbeat with an empty SSE frame, and the
+// default must stay the comment line: google.golang.org/genai skips "\n\n" but
+// rejects ": keep-alive" with "invalid stream chunk" (CLIProxyAPI 173baf1de
+// prior art, not decolua parity).
+func TestHeartbeatWriterWithFrame_EmitsCustomFrameOnly(t *testing.T) {
+	rec := &mockResponseWriter{}
+	hw := NewHeartbeatWriterWithFrame(context.Background(), rec, 20*time.Millisecond, []byte("\n\n"))
+	defer hw.Close()
+
+	time.Sleep(70 * time.Millisecond)
+
+	out := rec.String()
+	if !strings.Contains(out, "\n\n") {
+		t.Errorf("expected empty keep-alive frame, got %q", out)
+	}
+	if strings.Contains(out, ": keep-alive") {
+		t.Errorf("custom frame must not emit the comment heartbeat, got %q", out)
+	}
+	if !rec.wasFlushed() {
+		t.Errorf("expected flusher to be called")
+	}
+}
+
+// Negative control: the same call with no frame is the OpenAI/Claude comment
+// heartbeat every existing lane relies on.
+func TestHeartbeatWriterWithFrame_NilFrameKeepsDefault(t *testing.T) {
+	for name, frame := range map[string][]byte{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			rec := &mockResponseWriter{}
+			hw := NewHeartbeatWriterWithFrame(context.Background(), rec, 20*time.Millisecond, frame)
+			defer hw.Close()
+
+			time.Sleep(60 * time.Millisecond)
+
+			if out := rec.String(); !strings.Contains(out, ": keep-alive\n\n") {
+				t.Errorf("expected default keep-alive comment, got %q", out)
+			}
+		})
+	}
+}
+
+// A data write and a heartbeat tick are one critical section: the frame can
+// never land in the middle of a data frame.
+func TestHeartbeatWriterWithFrame_FrameNeverSplitsDataWrite(t *testing.T) {
+	rec := &mockResponseWriter{}
+	hw := NewHeartbeatWriterWithFrame(context.Background(), rec, time.Millisecond, []byte("\n\n"))
+	defer hw.Close()
+
+	payload := []byte("data: {\"candidates\":[]}\n\n")
+	for range 200 {
+		if _, err := hw.Write(payload); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+
+	if n := strings.Count(rec.String(), string(payload)); n != 200 {
+		t.Errorf("data frames intact = %d, want 200", n)
 	}
 }
 

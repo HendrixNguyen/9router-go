@@ -23,8 +23,6 @@ import (
 // answered {plan:"claude", quotas:{}} — "Account active. No quota limits
 // tracked." — without ever calling Anthropic.
 
-// claudeUsageURL is the OAuth usage endpoint. A var so tests can point it at an
-// httptest server.
 var claudeUsageURL = "https://api.anthropic.com/api/oauth/usage"
 
 const (
@@ -35,7 +33,7 @@ const (
 	// Base spelling; the version is refreshed per fetch through
 	// chat.ApplyClaudeCLIVersionHeader (upstream applyClaudeCliVersion),
 	// so a stale literal here never drifts from the chat lane's fingerprint.
-	claudeUsageUserAgent = "claude-cli/2.1.322 (external, cli)"
+	claudeUsageUserAgent = "claude-cli/2.1.337 (external, cli)"
 
 	// A successful read is reused for this long. The tracker polls every visible
 	// connection in one tick and several tabs can be open; the endpoint answers
@@ -59,8 +57,6 @@ var (
 	claudeUsageState = map[string]*claudeUsageEntry{}
 )
 
-// claudeUsageKey hashes the token so the credential itself never sits in a map
-// key.
 func claudeUsageKey(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
@@ -117,6 +113,13 @@ func fetchClaudeUsage(ctx context.Context, accessToken string) usageResult {
 		fetchURL += "?cedar_ember=1&skip_spend=1"
 	}
 
+	// The windows and the seat tier are two independent profile reads. Start the
+	// tier read now so the card waits for the slower of the two rather than for
+	// their sum, and buffer the channel so an early return below still lets the
+	// goroutine finish and exit.
+	planCh := make(chan string, 1)
+	go func() { planCh <- fetchClaudePlan(ctx, accessToken) }()
+
 	status, hdr, body, err := usageDo(ctx, http.MethodGet, fetchURL, map[string]string{
 		"Authorization":     "Bearer " + accessToken,
 		"Accept":            "application/json",
@@ -145,6 +148,15 @@ func fetchClaudeUsage(ctx context.Context, accessToken string) usageResult {
 	}
 
 	res := parseClaudeUsage(usageJSON(body))
+	// The seat's tier is not in the usage document; it lives on oauth/profile.
+	// No expiry is attached because that profile reports none — see
+	// usage_claude_plan.go. A failed read leaves the badge off, never the rows.
+	if plan := <-planCh; plan != "" {
+		if res.extra == nil {
+			res.extra = map[string]any{}
+		}
+		res.extra["subscription"] = map[string]any{"plan": plan}
+	}
 	if len(res.quotas) > 0 {
 		claudeUsageUpdate(key, func(e *claudeUsageEntry) {
 			e.result, e.hasResult = res, true
@@ -273,8 +285,6 @@ func claudeUtilization(v any) *float64 {
 	return nil
 }
 
-// claudeWindowRow renders one window. The endpoint reports utilization as the
-// percent USED, so remaining is derived; total is 100 like the Codex rows.
 func claudeWindowRow(utilization *float64, resetsAt any) map[string]any {
 	if utilization == nil {
 		return nil

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -72,30 +73,17 @@ const (
 // fixed constant: changing it would orphan every existing upstream session.
 var freePiSessionNamespace = uuid.MustParse("6f70656e-7069-2d66-7265-6570692d7365")
 
-// freePiProcessEpoch identifies THIS process for the lifetime of the binary. It
-// is the lease value, so a lease row can be attributed to its holder.
 var freePiProcessEpoch = uuid.New().String()
 
-// freePiStripeCount is the number of mutexes guarding accounts. Striping keeps
-// memory O(1) with no map to bound, while still serializing the only critical
-// section that matters: the read-lease / reset / record-lease decision
-// (AGENTS.md section 4.G — an unbounded per-connection lock map is a leak).
 const freePiStripeCount = 64
 
 var freePiStripes [freePiStripeCount]sync.Mutex
 
-// freePiStripe returns the mutex guarding one account's reset decision.
 func freePiStripe(accountKey string) *sync.Mutex {
 	sum := sha256.Sum256([]byte(accountKey))
 	return &freePiStripes[int(sum[0])%freePiStripeCount]
 }
 
-// freePiAccountKey is the stable, non-secret identity of a free-pi account.
-//
-// The JWT `sub` claim is the account id (see testdata/freepi/auth-token-granted.json).
-// When a token cannot be decoded — a malformed paste, or a future opaque
-// credential — the token itself is hashed instead, so callers still get a
-// stable key and the raw secret never reaches the leases table or a log.
 func freePiAccountKey(apiKey string) string {
 	if sub := freePiJWSubject(apiKey); sub != "" {
 		return "sub:" + sub
@@ -130,18 +118,38 @@ func freePiJWSubject(token string) string {
 	return claims.Sub
 }
 
+func freePiAccountSessionID(apiKey string) string {
+	return uuid.NewSHA1(freePiSessionNamespace, []byte(freePiAccountKey(apiKey))).String()
+}
+
+func freePiSessionVariant(apiKey string, step uint64) string {
+	if step == 0 {
+		return freePiAccountSessionID(apiKey)
+	}
+	name := fmt.Sprintf("%s/rotation/%d", freePiAccountKey(apiKey), step)
+	return uuid.NewSHA1(freePiSessionNamespace, []byte(name)).String()
+}
+
 // freePiSessionIDFor returns the upstream session id for one connection.
 //
-// precedence: an explicitly stored id (written at login) wins, so an operator
-// can pin it; otherwise it is derived from the account identity, which is what
-// makes every process and every extra connection converge on one session.
-func freePiSessionIDFor(apiKey string, connData map[string]any) string {
-	if connData != nil {
-		if stored, ok := connData["freePiSessionId"].(string); ok && stored != "" {
-			return stored
-		}
-	}
-	return uuid.NewSHA1(freePiSessionNamespace, []byte(freePiAccountKey(apiKey))).String()
+// The id is ALWAYS derived from the account identity and never read from stored
+// connection data. That is the invariant the whole rotation design rests on: the
+// id must be a function of the account, so account A can never present account
+// B's id — which is exactly what upstream refuses with "This conversation
+// belongs to another free-pi account."
+//
+// A stored value used to win here, as an operator "pin". Nothing in the product
+// ever set one (the dashboard has no field for it) but the login handler wrote
+// the derived value into that slot as a cache, and every reader then treated it
+// as authoritative — so freePiRotatedSessionIDFor returned it at every step and
+// rotation could never change anything. Deriving unconditionally removes the
+// failure mode instead of documenting around it.
+func freePiSessionIDFor(apiKey string, _ map[string]any) string {
+	return freePiAccountSessionID(apiKey)
+}
+
+func freePiRotatedSessionIDFor(apiKey string, _ map[string]any, step uint64) string {
+	return freePiSessionVariant(apiKey, step)
 }
 
 // FreePiSessionID is the exported form of the derivation, so the login handler
@@ -151,11 +159,6 @@ func FreePiSessionID(apiKey string) string {
 	return freePiSessionIDFor(apiKey, nil)
 }
 
-// freePiClientVersionFor returns the x-client-version to send.
-//
-// The server refuses clients below a minimum it publishes at GET
-// /client-version, so the value stored at login (the server's own `latest`) is
-// preferred over the compiled-in floor.
 func freePiClientVersionFor(connData map[string]any) string {
 	if connData != nil {
 		if v, ok := connData["freePiClientVersion"].(string); ok && v != "" {
@@ -165,10 +168,6 @@ func freePiClientVersionFor(connData map[string]any) string {
 	return providers.FreePiClientVersion
 }
 
-// freePiAutoResetEnabled reports whether the connection permits an automatic
-// POST /session/reset. Default is enabled; `freePiAutoReset: false` opts out,
-// which is the documented setting for anyone running free-pi-cli interactively
-// on the same account.
 func freePiAutoResetEnabled(connData map[string]any) bool {
 	if connData == nil {
 		return true

@@ -1,13 +1,13 @@
 package agy
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	encodingjson "encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
+
+	"9router/proxy/internal/atomicfile"
 )
 
 // Credentials is an OAuth token pair for one account. Tokens are shared with
@@ -42,8 +42,6 @@ func NewAccountDir(root string) (*AccountDir, error) {
 	return &AccountDir{Root: abs}, nil
 }
 
-// WriteCredentials atomically writes agy's file-backed OAuth credential. The
-// payload shape matches agy 1.5.9's FileTokenStorage (sidkang/agy-acp reference).
 func (d *AccountDir) WriteCredentials(creds Credentials) error {
 	if creds.AccessToken == "" || creds.RefreshToken == "" {
 		return fmt.Errorf("incomplete credentials: access and refresh tokens are required")
@@ -76,21 +74,19 @@ func (d *AccountDir) WriteCredentials(creds Credentials) error {
 		return fmt.Errorf("marshal credential payload: %w", err)
 	}
 	tokenFile := filepath.Join(appDataDir, "antigravity-oauth-token")
-	if err := writeFileAtomic(tokenFile, payload, 0o600); err != nil {
+	if err := atomicfile.WriteFile(tokenFile, payload, 0o600); err != nil {
 		return fmt.Errorf("write credential: %w", err)
 	}
 	state, err := encodingjson.Marshal(map[string]string{"methodId": "oauth-personal"})
 	if err != nil {
 		return fmt.Errorf("marshal auth state: %w", err)
 	}
-	if err := writeFileAtomic(filepath.Join(cacheDir, "acp-auth-state.json"), state, 0o600); err != nil {
+	if err := atomicfile.WriteFile(filepath.Join(cacheDir, "acp-auth-state.json"), state, 0o600); err != nil {
 		return fmt.Errorf("write auth state: %w", err)
 	}
 	return nil
 }
 
-// Clear removes credential material from the account dir once a turn ends.
-// The directory itself is kept so repeated spawns can reuse the layout.
 func (d *AccountDir) Clear() error {
 	appDataDir := filepath.Join(d.Root, ".gemini", "antigravity-cli")
 	for _, p := range []string{
@@ -102,24 +98,4 @@ func (d *AccountDir) Clear() error {
 		}
 	}
 	return nil
-}
-
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp := path + "." + randomHex(6) + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return os.Chmod(path, mode)
-}
-
-func randomHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return fmt.Sprintf("%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b)
 }

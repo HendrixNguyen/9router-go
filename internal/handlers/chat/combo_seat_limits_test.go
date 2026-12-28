@@ -1,6 +1,8 @@
 package chat
 
 import (
+	"context"
+
 	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +11,6 @@ import (
 	"9router/proxy/internal/db"
 )
 
-// comboSeatLeaf is the /v1/models entry shape these tests read: the top-level
-// token limits are pointers because a combo may legitimately omit them.
 type comboSeatLeaf struct {
 	ID                  string `json:"id"`
 	OwnedBy             string `json:"owned_by"`
@@ -18,7 +18,6 @@ type comboSeatLeaf struct {
 	MaxCompletionTokens *int   `json:"max_completion_tokens"`
 }
 
-// comboModelsResponse reads the advertised entries of one /v1/models call.
 func comboModelsResponse(t *testing.T, h *ChatHandler) []comboSeatLeaf {
 	t.Helper()
 	w := httptest.NewRecorder()
@@ -35,8 +34,6 @@ func comboModelsResponse(t *testing.T, h *ChatHandler) []comboSeatLeaf {
 	return resp.Data
 }
 
-// comboEntry returns the advertised entry for a combo id, failing when the
-// handler dropped it.
 func comboEntry(t *testing.T, entries []comboSeatLeaf, id string) comboSeatLeaf {
 	t.Helper()
 	for _, entry := range entries {
@@ -48,7 +45,6 @@ func comboEntry(t *testing.T, entries []comboSeatLeaf, id string) comboSeatLeaf 
 	return comboSeatLeaf{}
 }
 
-// wantLimit asserts a limit is published with the exact value.
 func wantLimit(t *testing.T, field string, got *int, want int) {
 	t.Helper()
 	if got == nil {
@@ -60,8 +56,6 @@ func wantLimit(t *testing.T, field string, got *int, want int) {
 	}
 }
 
-// wantAbsent asserts a limit is not published at all — an unknown limit has to
-// be omitted, not filled in with a guess the client would then trust.
 func wantAbsent(t *testing.T, field string, got *int) {
 	t.Helper()
 	if got != nil {
@@ -222,7 +216,7 @@ func TestHandleModels_ComboSeatConnectionAliasResolvesCapabilities(t *testing.T)
 	database, cleanup := setupChatTestDB(t)
 	defer cleanup()
 
-	if err := db.NewRepo(database).CreateProviderConnection("custom-conn-id", "openai", "apikey", "my-openai-alias", `{"apiKey":"sk-test"}`); err != nil {
+	if err := db.NewRepo(database).CreateProviderConnection(context.Background(), "custom-conn-id", "openai", "apikey", "my-openai-alias", `{"apiKey":"sk-test"}`); err != nil {
 		t.Fatalf("create connection: %v", err)
 	}
 
@@ -301,6 +295,79 @@ func TestHandleModels_ComboCustomModeWithoutWindowFallsBackToMin(t *testing.T) {
 
 	entry := comboEntry(t, comboModelsResponse(t, NewChatHandler(repo)), "custom-combo")
 	wantLimit(t, "context_length", entry.ContextLength, 128000)
+}
+
+// A nested combo's own mode is resolved before its parent folds it, which is
+// what upstream does (route.js comboSeatLimits calls resolveComboContextWindow
+// on each nested result). Folding raw leaves instead made inner's "max" choice
+// invisible: outer in the default min mode advertised inner's narrowest leaf
+// even though inner promised its widest.
+func TestHandleModels_NestedComboModeResolvedBeforeParentFolds(t *testing.T) {
+	database, cleanup := setupChatTestDB(t)
+	defer cleanup()
+	repo := db.NewRepo(database)
+	// inner spans 128000 (deepseek-chat) to 1000000 (claude-sonnet-4-6) and
+	// advertises the widest. Outer holds only inner plus another 1000000 seat,
+	// so folding inner's raw leaves would publish 128000 while folding inner's
+	// resolved window publishes 1000000 — the two readings differ only when the
+	// nested mode is honoured.
+	if err := repo.SetComboStrategy("inner-max", db.ComboStrategy{
+		Strategy:          "fallback",
+		ContextWindowMode: db.ComboWindowModeMax,
+	}); err != nil {
+		t.Fatalf("set inner strategy: %v", err)
+	}
+	seeds := []struct{ id, name, models string }{
+		{"c-inner", "inner-max", `["deepseek/deepseek-chat","anthropic/claude-sonnet-4-6"]`},
+		{"c-outer", "outer-wrap", `["inner-max","openai/gpt-4.1"]`},
+	}
+	for _, s := range seeds {
+		if _, err := database.Exec(`INSERT INTO combos (id, name, kind, models, createdAt, updatedAt) VALUES (?, ?, 'llm', ?, '2026-07-18T00:00:00Z', '2026-07-18T00:00:00Z')`,
+			s.id, s.name, s.models); err != nil {
+			t.Fatalf("seed combo %s: %v", s.name, err)
+		}
+	}
+
+	entries := comboModelsResponse(t, NewChatHandler(repo))
+	wantLimit(t, "inner context_length", comboEntry(t, entries, "inner-max").ContextLength, 1000000)
+	wantLimit(t, "outer context_length", comboEntry(t, entries, "outer-wrap").ContextLength, 1000000)
+}
+
+// The same propagation in max mode: a parent in max mode must see the nested
+// combo's resolved window, not its widest raw leaf, so a nested combo pinned to
+// a small custom window does not widen the parent past what it can serve.
+func TestHandleModels_NestedComboCustomWindowCapsParentMax(t *testing.T) {
+	database, cleanup := setupChatTestDB(t)
+	defer cleanup()
+	repo := db.NewRepo(database)
+	if err := repo.SetComboStrategy("inner-capped", db.ComboStrategy{
+		Strategy:          "fallback",
+		ContextWindowMode: db.ComboWindowModeCustom,
+		ContextWindow:     200000,
+	}); err != nil {
+		t.Fatalf("set inner strategy: %v", err)
+	}
+	if err := repo.SetComboStrategy("outer-max", db.ComboStrategy{
+		Strategy:          "fallback",
+		ContextWindowMode: db.ComboWindowModeMax,
+	}); err != nil {
+		t.Fatalf("set outer strategy: %v", err)
+	}
+	seeds := []struct{ id, name, models string }{
+		{"c-inner2", "inner-capped", `["deepseek/deepseek-chat","anthropic/claude-sonnet-4-6"]`},
+		{"c-outer2", "outer-max", `["inner-capped"]`},
+	}
+	for _, s := range seeds {
+		if _, err := database.Exec(`INSERT INTO combos (id, name, kind, models, createdAt, updatedAt) VALUES (?, ?, 'llm', ?, '2026-07-18T00:00:00Z', '2026-07-18T00:00:00Z')`,
+			s.id, s.name, s.models); err != nil {
+			t.Fatalf("seed combo %s: %v", s.name, err)
+		}
+	}
+
+	entries := comboModelsResponse(t, NewChatHandler(repo))
+	// Max over the single nested effective window (200000), not over the raw
+	// leaves (which would give 1000000).
+	wantLimit(t, "outer context_length", comboEntry(t, entries, "outer-max").ContextLength, 200000)
 }
 
 // Invalid mode strings resolve to min instead of publishing a bogus window.

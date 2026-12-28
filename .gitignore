@@ -7,6 +7,7 @@
 web/dist/
 web/.dist-stamp
 _site/
+dist/
 
 # A locally built gateway binary must never enter a commit. One slipped in
 # through a pull request once (66 MB); the entry keeps it out.
@@ -102,3 +103,14 @@ stitch-screenshots/
 # resolving without a second copy entering history. Add one here if you want it
 # kept; docs/screenshots/ is for the ones the site and README reference.
 /pr-*.png
+
+# Local SQLite -> PG migration dumps and snapshots (user data; never commit)
+deploy/migrate/
+deploy/migrate-src/
+deploy/migrate-out/
+deploy/docker-compose.override.yml
+
+# Python bytecode
+__pycache__/
+*.pyc
+basechk/

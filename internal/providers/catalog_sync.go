@@ -9,10 +9,12 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"9router/proxy/internal/atomicfile"
+	"9router/proxy/internal/pricing"
 
 	"9router/proxy/internal/log"
 )
@@ -36,6 +38,31 @@ type SyncedModelLimits struct {
 	MaxOutput     int `json:"maxOutput,omitempty"`
 }
 
+// SyncedModelPricing holds synced list prices from models.dev for a
+// provider/model pair. Pointers distinguish an absent rate from an explicit
+// zero so "free" prices are preserved instead of being dropped.
+// SyncedLongContextPricing holds the per-tier rates above a context threshold.
+type SyncedLongContextPricing struct {
+	Threshold          int      `json:"threshold"`
+	InputPer1M         *float64 `json:"input,omitempty"`
+	OutputPer1M        *float64 `json:"output,omitempty"`
+	CachedPer1M        *float64 `json:"cached,omitempty"`
+	ReasoningPer1M     *float64 `json:"reasoning,omitempty"`
+	CacheCreationPer1M *float64 `json:"cache_creation,omitempty"`
+}
+
+// SyncedModelPricing holds synced list prices from models.dev for a
+// provider/model pair. Pointers distinguish an absent rate from an explicit
+// zero so "free" prices are preserved instead of being dropped.
+type SyncedModelPricing struct {
+	InputPer1M         *float64                  `json:"input,omitempty"`
+	OutputPer1M        *float64                  `json:"output,omitempty"`
+	CachedPer1M        *float64                  `json:"cached,omitempty"`
+	ReasoningPer1M     *float64                  `json:"reasoning,omitempty"`
+	CacheCreationPer1M *float64                  `json:"cache_creation,omitempty"`
+	LongContext        *SyncedLongContextPricing `json:"long_context,omitempty"`
+}
+
 // SyncedCatalog represents the processed catalog file written to disk / kept in
 // memory. The file is shared with upstream, whose writer emits `syncedAt` as
 // epoch milliseconds and adds `v`/`etag` fields — so SyncedAt is written as an
@@ -47,6 +74,7 @@ type SyncedCatalog struct {
 	SyncedAt  string                                  `json:"syncedAt,omitempty"`
 	Models    map[string]SyncedModelModalities        `json:"models"`
 	Providers map[string]map[string]SyncedModelLimits `json:"providers"`
+	Prices    map[string]SyncedModelPricing           `json:"prices,omitempty"`
 }
 
 // UnmarshalJSON accepts syncedAt as either an ISO string (this build's writer)
@@ -93,8 +121,13 @@ var (
 
 // ProviderAliases maps 9router provider IDs to models.dev provider IDs for limit resolution.
 var ProviderAliases = map[string]string{
-	"glm":           "zai",
-	"glm-cn":        "zhipuai",
+	"glm":    "zai",
+	"glm-cn": "zhipuai",
+	// The ZCode start-plan lane is served from the Z.ai coding-plan catalog.
+	// Without this mapping `zcode/glm-5.4` misses models.dev's 1M entry and
+	// falls through to the `*glm-5*` 200k pattern. This is only a catalog
+	// lookup key — routing and credentials stay strictly zcode-owned.
+	"zcode":         "zai-coding-plan",
 	"claude":        "anthropic",
 	"gemini":        "google",
 	"kimi":          "moonshotai",
@@ -117,6 +150,11 @@ var ProviderAliases = map[string]string{
 	// zen/* model missed the catalog and fell through to the substring table
 	// (128000/4096) even though the catalog carries the real window.
 	"openai-compatible-chat-opencode-free-bridge": "opencode",
+	// The opencode-acp lane serves the same weights through the OpenCode CLI,
+	// and models.dev files them under `opencode`. The mapping is only a
+	// catalog lookup key — routing and credentials stay strictly
+	// opencode-acp-owned.
+	"opencode-acp": "opencode",
 }
 
 // GetCatalogState returns the current synchronization state.
@@ -243,6 +281,22 @@ func GetCatalogLimits(provider, model string) (contextWindow, maxOutput int) {
 	if globalCatalog == nil || globalCatalog.Providers == nil {
 		return 0, 0
 	}
+	// MiniMax can advertise models before the registry lists them. Their
+	// limits must come from MiniMax itself: another provider publishing the
+	// same id must not lend its numbers (upstream modelCatalog/sync.js,
+	// bf0ad380a). Registered ids keep the alias-expanded lookup below.
+	if strings.EqualFold(provider, "minimax") && !minimaxRegistryHas(base) {
+		byModel, ok := globalCatalog.Providers["minimax"]
+		if !ok {
+			return 0, 0
+		}
+		for _, candidate := range candidates {
+			if limits, found := byModel[candidate]; found {
+				return limits.ContextWindow, limits.MaxOutput
+			}
+		}
+		return 0, 0
+	}
 	keys := catalogProviderKeys(provider)
 	for _, key := range keys {
 		byModel, ok := globalCatalog.Providers[key]
@@ -258,7 +312,101 @@ func GetCatalogLimits(provider, model string) (contextWindow, maxOutput int) {
 	return 0, 0
 }
 
+// minimaxRegistryHas reports whether the static minimax catalogue declares
+// this (base-normalized) model id. Case-insensitive because the catalog keys
+// are lowercased while the registry keeps upstream's casing.
+func minimaxRegistryHas(base string) bool {
+	for _, id := range GetProviderModels("minimax") {
+		if strings.EqualFold(id, base) {
+			return true
+		}
+	}
+	return false
+}
+
 // LoadCatalogFromFile loads cached catalog from disk if it exists.
+// GetCatalogPricing returns the models.dev-synced list price for a provider/model
+// pair, mirroring upstream getCatalogPricing. It resolves provider aliases and
+// candidate model spellings the same way GetCatalogLimits does. The boolean is
+// false when no synced entry exists; an explicit zero price is still true.
+func GetCatalogPricing(provider, model string) (pricing.ModelPricing, bool) {
+	if model == "" {
+		return pricing.ModelPricing{}, false
+	}
+	base := catalogBaseID(model)
+	full := strings.ToLower(model)
+	if idx := strings.Index(full, ":"); idx != -1 {
+		full = full[:idx]
+	}
+	candidates := []string{base}
+	if full != base {
+		candidates = append(candidates, full)
+	}
+	if idx := strings.Index(full, "/"); idx != -1 && full[idx+1:] != base {
+		candidates = append(candidates, full[idx+1:])
+	}
+	catalogMu.RLock()
+	defer catalogMu.RUnlock()
+	if globalCatalog == nil || globalCatalog.Prices == nil {
+		return pricing.ModelPricing{}, false
+	}
+	keys := catalogProviderKeys(provider)
+	for _, key := range keys {
+		for _, candidate := range candidates {
+			if sp, ok := globalCatalog.Prices[key+":"+candidate]; ok {
+				return syncedPricingToModel(sp), true
+			}
+		}
+	}
+	// bare model key fallback
+	for _, candidate := range candidates {
+		if sp, ok := globalCatalog.Prices[candidate]; ok {
+			return syncedPricingToModel(sp), true
+		}
+	}
+	return pricing.ModelPricing{}, false
+}
+
+func syncedPricingToModel(sp SyncedModelPricing) pricing.ModelPricing {
+	out := pricing.ModelPricing{}
+	if sp.InputPer1M != nil {
+		out.InputPer1M = *sp.InputPer1M
+	}
+	if sp.OutputPer1M != nil {
+		out.OutputPer1M = *sp.OutputPer1M
+	}
+	if sp.CachedPer1M != nil {
+		out.CachedPer1M = *sp.CachedPer1M
+	}
+	if sp.ReasoningPer1M != nil {
+		out.ReasoningPer1M = *sp.ReasoningPer1M
+	}
+	if sp.CacheCreationPer1M != nil {
+		out.CacheCreationPer1M = *sp.CacheCreationPer1M
+	}
+	// A partial tier (missing rates) still prices through the long-context
+	// fallbacks in CalculateCost, so only its presence and input/output rates
+	// gate publication; a zero threshold is not a tier.
+	if sp.LongContext != nil && sp.LongContext.Threshold > 0 && sp.LongContext.InputPer1M != nil && sp.LongContext.OutputPer1M != nil {
+		out.LongContext = &pricing.LongContextPricing{
+			Threshold:          sp.LongContext.Threshold,
+			InputPer1M:         *sp.LongContext.InputPer1M,
+			OutputPer1M:        *sp.LongContext.OutputPer1M,
+			CachedPer1M:        derefFloat64(sp.LongContext.CachedPer1M),
+			ReasoningPer1M:     derefFloat64(sp.LongContext.ReasoningPer1M),
+			CacheCreationPer1M: derefFloat64(sp.LongContext.CacheCreationPer1M),
+		}
+	}
+	return out
+}
+
+func derefFloat64(p *float64) float64 {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
 func LoadCatalogFromFile(filePath string) error {
 	if filePath == "" {
 		return nil
@@ -281,6 +429,47 @@ func LoadCatalogFromFile(filePath string) error {
 	syncState.ModelCount = len(cat.Models)
 	syncStateMu.Unlock()
 
+	return nil
+}
+
+type syncedTierRate struct {
+	Input      *float64 `json:"input"`
+	Output     *float64 `json:"output"`
+	CacheRead  *float64 `json:"cache_read"`
+	CacheWrite *float64 `json:"cache_write"`
+	Reasoning  *float64 `json:"reasoning"`
+	Tier       struct {
+		Type string `json:"type"`
+		Size int    `json:"size"`
+	} `json:"tier"`
+}
+
+type syncedModelCostRaw struct {
+	Input      *float64         `json:"input"`
+	Output     *float64         `json:"output"`
+	CacheRead  *float64         `json:"cache_read"`
+	CacheWrite *float64         `json:"cache_write"`
+	Reasoning  *float64         `json:"reasoning"`
+	Tiers      []syncedTierRate `json:"tiers"`
+}
+
+func syncedLongContextPricing(cost *syncedModelCostRaw) *SyncedLongContextPricing {
+	if cost == nil {
+		return nil
+	}
+	for _, t := range cost.Tiers {
+		if t.Tier.Type != "context" || t.Tier.Size <= 0 || t.Input == nil || t.Output == nil {
+			continue
+		}
+		return &SyncedLongContextPricing{
+			Threshold:          t.Tier.Size,
+			InputPer1M:         t.Input,
+			OutputPer1M:        t.Output,
+			CachedPer1M:        t.CacheRead,
+			ReasoningPer1M:     t.Reasoning,
+			CacheCreationPer1M: t.CacheWrite,
+		}
+	}
 	return nil
 }
 
@@ -356,6 +545,7 @@ func SyncModelCatalog(ctx context.Context, client *http.Client, filePath string)
 				Context int `json:"context"`
 				Output  int `json:"output"`
 			} `json:"limit"`
+			Cost *syncedModelCostRaw `json:"cost"`
 		} `json:"models"`
 	}
 
@@ -368,6 +558,7 @@ func SyncModelCatalog(ctx context.Context, client *http.Client, filePath string)
 
 	modelsMap := make(map[string]SyncedModelModalities)
 	providersMap := make(map[string]map[string]SyncedModelLimits)
+	pricesMap := make(map[string]SyncedModelPricing)
 
 	for provID, provData := range rawData {
 		// Several upstream ids normalize to the same base (claude-opus-4-thinking:1024,
@@ -414,6 +605,32 @@ func SyncModelCatalog(ctx context.Context, client *http.Client, filePath string)
 					MaxOutput:     mData.Limit.Output,
 				}
 			}
+			// Prices: only when both input and output are present (upstream
+			// toPricing rejects otherwise). Absent rates stay nil so an
+			// explicit zero is preserved rather than being dropped.
+			if mData.Cost != nil && mData.Cost.Input != nil && mData.Cost.Output != nil {
+				pricing := SyncedModelPricing{
+					InputPer1M:         mData.Cost.Input,
+					OutputPer1M:        mData.Cost.Output,
+					CachedPer1M:        mData.Cost.CacheRead,
+					ReasoningPer1M:     mData.Cost.Reasoning,
+					CacheCreationPer1M: mData.Cost.CacheWrite,
+					LongContext:        syncedLongContextPricing(mData.Cost),
+				}
+				locals := catalogProviderKeys(provID)
+				for _, local := range locals {
+					pricesMap[local+":"+base] = pricing
+				}
+				hasProv := false
+				for _, l := range locals {
+					if l == provID {
+						hasProv = true
+					}
+				}
+				if !hasProv {
+					pricesMap[provID+":"+base] = pricing
+				}
+			}
 		}
 	}
 
@@ -422,6 +639,7 @@ func SyncModelCatalog(ctx context.Context, client *http.Client, filePath string)
 		SyncedAt:  nowStr,
 		Models:    modelsMap,
 		Providers: providersMap,
+		Prices:    pricesMap,
 	}
 
 	catalogMu.Lock()
@@ -437,11 +655,16 @@ func SyncModelCatalog(ctx context.Context, client *http.Client, filePath string)
 	syncState.ModelCount = len(modelsMap)
 	syncStateMu.Unlock()
 
-	// Write to disk if filePath configured
+	// Write to disk if filePath configured. The temp → sync → rename replace is
+	// what keeps a sync interrupted halfway from leaving a truncated catalog
+	// behind, which the next boot would fail to decode.
 	if filePath != "" {
-		_ = os.MkdirAll(filepath.Dir(filePath), 0755)
 		if outBytes, err := json.Marshal(synced, jsontext.WithIndent("  ")); err == nil {
-			_ = os.WriteFile(filePath, outBytes, 0644)
+			if writeErr := atomicfile.WriteFile(filePath, outBytes, 0o644); writeErr != nil {
+				// The in-memory catalog is already live; a disk failure must not
+				// fail an otherwise successful sync.
+				log.Warn("catalog_sync", "write catalog file failed", "path", filePath, "error", writeErr)
+			}
 		}
 	}
 
@@ -479,4 +702,8 @@ func StartBackgroundCatalogSync(ctx context.Context, client *http.Client, filePa
 			}
 		}
 	}()
+}
+
+func init() {
+	pricing.CatalogPricingLookup = GetCatalogPricing
 }

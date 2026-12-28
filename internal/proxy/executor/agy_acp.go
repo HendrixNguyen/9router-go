@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"9router/proxy/internal/acp"
 	"9router/proxy/internal/acp/agy"
 	"9router/proxy/internal/proxy"
 	"9router/proxy/internal/translator"
@@ -61,6 +62,11 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 		PermissionMode: permMode,
 		MCPTools:       agy.ToolsFromOpenAI(chat.Tools),
 		MCPSeeded:      seedToolResults(chat.Messages),
+	}
+	// The connection's resolved egress reaches the CLI through its
+	// environment, the same resolution the HTTP lanes dial through.
+	if req.ProxyURL != "" {
+		opts.ExtraEnv = append(opts.ExtraEnv, acp.ProxyEnv(req.ProxyURL)...)
 	}
 	if v, ok := req.ConnData["agyPath"].(string); ok && v != "" {
 		opts.Binary = v
@@ -144,7 +150,7 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 			)
 		}
 		emit := func(chunk map[string]any) error {
-			markTTFT(req, req.StartTime)
+			markTTFT(req.TTFT, req.StartTime)
 			b, jerr := json.Marshal(chunk)
 			if jerr != nil {
 				return jerr
@@ -191,7 +197,7 @@ func ForwardAGYACP(w http.ResponseWriter, req *Request) error {
 			}
 			if ev.Kind == agy.UpdateText && ev.Text != "" {
 				if first {
-					markTTFT(req, req.StartTime)
+					markTTFT(req.TTFT, req.StartTime)
 				}
 				first = false
 				_ = emit(base([]map[string]any{{"index": 0, "delta": map[string]any{"content": ev.Text}, "finish_reason": nil}}))
@@ -335,8 +341,7 @@ func acpError(err error) error {
 		status = http.StatusForbidden
 	case errors.Is(err, agy.ErrBinary):
 		status = http.StatusServiceUnavailable
-	case errors.Is(err, agy.ErrNoModel), errors.Is(err, agy.ErrNoCred):
-		status = http.StatusBadRequest
+	case errors.Is(err, agy.ErrNoModel), errors.Is(err, agy.ErrNoCred), errors.Is(err, agy.ErrStall):
 	}
 	return &proxy.UpstreamError{StatusCode: status, Body: jsonError("agy-acp: " + err.Error())}
 }
@@ -346,9 +351,6 @@ func jsonError(msg string) []byte {
 	return b
 }
 
-// seedToolResults maps tool names to their prior results from the OpenAI
-// message history, so a multi-turn tool call gets the real data instead of an
-// "awaiting result" placeholder.
 func seedToolResults(messages []agy.ChatMessage) map[string]string {
 	byID := map[string]string{}
 	byName := map[string]string{}

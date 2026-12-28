@@ -2,6 +2,7 @@ package executor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"9router/proxy/internal/log"
@@ -46,45 +48,55 @@ var (
 var opencodePseudoHeaderOrder = []string{":method", ":path", ":authority", ":scheme"}
 
 var opencodeHeaderOrder = []string{
-	"content-type",
+	"accept",
 	"authorization",
+	"b3",
+	"content-encoding",
+	"content-type",
+	"traceparent",
 	"user-agent",
 	"x-opencode-client",
+	"x-opencode-project",
 	"x-opencode-session",
 	"x-opencode-session-id",
 	"x-session-affinity",
 	"x-session-id",
-	"x-opencode-project",
-	"accept",
-	"traceparent",
-	"b3",
+	// Runtime headers Bun's fetch appends after the user headers, in this
+	// order. They participate in the same order list so fhttp writes them
+	// in Bun's positions instead of its own (Content-Length first).
+	"connection",
+	"host",
+	"accept-encoding",
+	"content-length",
 }
 
-// bunBoringSSLSpec returns a ClientHelloSpec matching Bun's BoringSSL handshake
-// (17 cipher suites and 12 extensions in exact baseline order).
+func bunWireHeaderName(name string) string {
+	switch strings.ToLower(name) {
+	case "accept":
+		return "Accept"
+	case "accept-encoding":
+		return "Accept-Encoding"
+	case "authorization":
+		return "Authorization"
+	case "connection":
+		return "Connection"
+	case "content-encoding":
+		return "Content-Encoding"
+	case "content-type":
+		return "Content-Type"
+	case "host":
+		return "Host"
+	case "user-agent":
+		return "User-Agent"
+	default:
+		return strings.ToLower(name)
+	}
+}
+
 func bunBoringSSLSpec() (tls.ClientHelloSpec, error) {
 	return bunBoringSSLSpecFor(false), nil
 }
 
-// bunBoringSSLSpecFor builds the Bun ClientHello.
-//
-// referenceFingerprint selects the layout opencode2api measured against Bun
-// 1.4.3's fetch (JA4 t13d1713h1), which differs from the baseline in three
-// places:
-//
-//   - ALPN is HTTP/1.1 only. Bun's fetch speaks HTTP/1.1, so a ClientHello
-//     offering h2 is not what it sends.
-//   - The post-quantum hybrid X25519MLKEM768 leads SupportedCurves and is sent
-//     as a key share, with CurveP521 dropped. Verified: utls materializes the
-//     MLKEM share (1216 bytes) even though the spec carries no explicit bytes,
-//     so listing the group is enough — see
-//     TestBunSpec_MLKEMKeyShareIsMaterialized.
-//   - PKCS1WithSHA1 is appended after PKCS1WithSHA512.
-//
-// It stays opt-in because the baseline is the layout this repository has run in
-// production, and neither could be validated against a live 200 while this was
-// written: the gate refused the probe egress on quota. Turning the reference
-// layout on unverified would replace a known-good handshake with a guess.
 func bunBoringSSLSpecFor(referenceFingerprint bool) tls.ClientHelloSpec {
 	ciphers := []uint16{
 		tls.TLS_AES_128_GCM_SHA256,
@@ -138,7 +150,13 @@ func bunBoringSSLSpecFor(referenceFingerprint bool) tls.ClientHelloSpec {
 			{Group: tls.X25519},
 		}
 		alpn = []string{"http/1.1"}
-		signatureAlgorithms = append(signatureAlgorithms, tls.PKCS1WithSHA1)
+		// Bun's list ends ...,0601,0807,0603,0201 (PKCS1-SHA512, Ed25519,
+		// ECDSA-P521-SHA512, PKCS1-SHA1) — measured on Bun 1.4.5 fetch
+		// (the shipped CLI embeds 1.4.4 with the same list). The earlier
+		// reference spec appended only PKCS1WithSHA1, leaving the
+		// signature_algorithms extension two schemes short of the CLI's.
+		signatureAlgorithms = append(signatureAlgorithms,
+			tls.Ed25519, tls.ECDSAWithP521AndSHA512, tls.PKCS1WithSHA1)
 	}
 
 	extensions := []tls.TLSExtension{
@@ -167,21 +185,10 @@ func bunBoringSSLSpecFor(referenceFingerprint bool) tls.ClientHelloSpec {
 	}
 }
 
-// opencodeReferenceFingerprint reports whether the reference (opencode2api)
-// Bun fingerprint is enabled via OPENCODE_V2_REFERENCE_FINGERPRINT=1.
-//
-// It is opt-in because the baseline is the handshake this repository has run in
-// production while the reference layout could not be validated against a live
-// 200. One escape hatch, one reason: the transport spec, the Chat body key
-// order and the extra sigalg are all the same "match the reference byte for
-// byte" decision, so a single flag flips them together and a single flag
-// reverts them.
 func opencodeReferenceFingerprint() bool {
 	return os.Getenv("OPENCODE_V2_REFERENCE_FINGERPRINT") == "1"
 }
 
-// newOpencodeClientProfile builds a ClientProfile configured with Bun's BoringSSL
-// TLS ClientHello and HTTP/2 settings.
 func newOpencodeClientProfile() profiles.ClientProfile {
 	reference := opencodeReferenceFingerprint()
 	specFactory := bunBoringSSLSpec
@@ -229,11 +236,23 @@ func newOpencodeClientProfile() profiles.ClientProfile {
 	)
 }
 
-// newOpencodeStealthClient constructs an HttpClient with proxy support and no redirects.
+func opencodeStealthDialer() net.Dialer {
+	return net.Dialer{
+		Timeout:   8 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(network, _ string, _ syscall.RawConn) error {
+			if strings.HasPrefix(network, "tcp6") {
+				return &net.OpError{Op: "dial", Err: syscall.EAFNOSUPPORT}
+			}
+			return nil
+		},
+	}
+}
+
 func newOpencodeStealthClient(reference *http.Client) (*opencodeStealthClient, error) {
 	options := []tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(120),
-		tls_client.WithDialer(net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}),
+		tls_client.WithDialer(opencodeStealthDialer()),
 		tls_client.WithClientProfile(newOpencodeClientProfile()),
 		tls_client.WithNotFollowRedirects(),
 	}
@@ -252,13 +271,6 @@ func newOpencodeStealthClient(reference *http.Client) (*opencodeStealthClient, e
 	return &opencodeStealthClient{client: client}, nil
 }
 
-// opencodeProxyFrom recovers the proxy configured in reference.Transport.
-// A plain pool client carries a *http.Transport; the poolless client wraps a
-// safe transport in a *FallbackTransport, so its Base — the leg the request
-// actually travels — is the one to inspect. Missing either means the dial is
-// ambient: the stealth client then builds without a proxy and Go's ambient
-// egress never applies to it (it does not use net/http), which silently
-// bypassed an operator's HTTP_PROXY/ALL_PROXY on the free lane.
 func opencodeProxyFrom(reference *http.Client) string {
 	if reference == nil {
 		return ""
@@ -301,8 +313,6 @@ func getOpencodeStealthClient(reference *http.Client) (*opencodeStealthClient, e
 	return client, nil
 }
 
-// generateOpenCodeTraceHeaders generates random W3C traceparent and b3 headers
-// matching the shape the official OpenCode CLI emits.
 func generateOpenCodeTraceHeaders() (traceparent, b3 string) {
 	var traceIDBytes [16]byte
 	var spanIDBytes [8]byte
@@ -313,20 +323,34 @@ func generateOpenCodeTraceHeaders() (traceparent, b3 string) {
 	return fmt.Sprintf("00-%s-%s-01", traceID, spanID), fmt.Sprintf("%s-%s-1", traceID, spanID)
 }
 
-// forward issues a POST request through the stealth client and converts the
-// response to *http.Response so callers can consume it with standard interfaces.
 func (s *opencodeStealthClient) forward(ctx context.Context, targetURL string, headers map[string]string, body []byte) (*http.Response, error) {
+	wireHeaders := headers
+	if len(body) > 0 && opencodeStealthGzipForURL(targetURL) && !hasHeaderFold(headers, "content-encoding") {
+		compressed, err := gzipOpenCodeBody(body)
+		if err != nil {
+			return nil, err
+		}
+		body = compressed
+		wireHeaders = make(map[string]string, len(headers)+1)
+		for k, v := range headers {
+			wireHeaders[k] = v
+		}
+		wireHeaders["Content-Encoding"] = "gzip"
+	}
 	fReq, err := fhttp.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
-	for k, v := range headers {
-		fReq.Header.Set(k, v)
+	for k, v := range wireHeaders {
+		fReq.Header[bunWireHeaderName(k)] = []string{v}
 	}
-	if fReq.Header.Get("traceparent") == "" {
+	if _, ok := fReq.Header["traceparent"]; !ok {
 		tp, b3 := generateOpenCodeTraceHeaders()
-		fReq.Header.Set("traceparent", tp)
-		fReq.Header.Set("b3", b3)
+		fReq.Header["traceparent"] = []string{tp}
+		fReq.Header["b3"] = []string{b3}
+	}
+	if opencodeReferenceFingerprint() {
+		pinBunRuntimeHeaders(fReq)
 	}
 	fReq.Header[fhttp.HeaderOrderKey] = opencodeHeaderOrder
 
@@ -347,9 +371,57 @@ func (s *opencodeStealthClient) forward(ctx context.Context, targetURL string, h
 	return httpResp, nil
 }
 
-// forwardOpencodeRequest forwards an OpenCode request using the stealth TLS client
-// when targeting https://opencode.ai directly, or falls back to plain HTTP when
-// dialing a local mock server, an edge relay, or when OPENCODE_PLAIN_HTTP=1.
+func opencodeStealthGzipForURL(targetURL string) bool {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "opencode.ai" || strings.HasSuffix(host, ".opencode.ai")
+}
+
+func hasHeaderFold(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func gzipOpenCodeBody(body []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(body); err != nil {
+		return nil, fmt.Errorf("gzip opencode body: %w", err)
+	}
+	if err := zw.Close(); err != nil {
+		return nil, fmt.Errorf("close opencode gzip body: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+func pinBunRuntimeHeaders(fReq *fhttp.Request) {
+	has := func(lower string) bool {
+		for k := range fReq.Header {
+			if strings.EqualFold(k, lower) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("connection") {
+		fReq.Header["Connection"] = []string{"keep-alive"}
+	}
+	if !has("accept-encoding") {
+		fReq.Header["Accept-Encoding"] = []string{"gzip, deflate, br, zstd"}
+	}
+	if fReq.URL != nil && fReq.URL.Host != "" && !has("host") {
+		fReq.Host = fReq.URL.Host
+		fReq.Header["Host"] = []string{fReq.URL.Host}
+	}
+}
+
 func forwardOpencodeRequest(ctx context.Context, client *http.Client, cfg *providers.ProviderConfig, apiKey string, body []byte, isStream bool) (*http.Response, error) {
 	if !opencodeUsesStealth(cfg) {
 		return proxy.ForwardOpenAI(ctx, client, cfg, apiKey, body, isStream)
@@ -362,10 +434,6 @@ func forwardOpencodeRequest(ctx context.Context, client *http.Client, cfg *provi
 	return stealth.forward(ctx, cfg.BaseURL, opencodeStealthHeaders(cfg, apiKey, isStream), body)
 }
 
-// forwardOpencodeRequestDirect replays a refused free-tier request over a
-// direct egress (bypassing any assigned proxy): using plain HTTP when
-// stealth TLS is disabled or targeting a local/mock URL, and stealth TLS without
-// proxy when talking directly to opencode.ai.
 func forwardOpencodeRequestDirect(ctx context.Context, cfg *providers.ProviderConfig, apiKey string, body []byte, isStream bool) (*http.Response, error) {
 	if !opencodeUsesStealth(cfg) {
 		return proxy.ForwardOpenAI(ctx, nil, cfg, apiKey, body, isStream)
@@ -377,14 +445,10 @@ func forwardOpencodeRequestDirect(ctx context.Context, cfg *providers.ProviderCo
 	return stealth.forward(ctx, cfg.BaseURL, opencodeStealthHeaders(cfg, apiKey, isStream), body)
 }
 
-// opencodeUsesStealth reports whether this lane talks to opencode.ai directly
-// and so must use the stealth TLS stack.
 func opencodeUsesStealth(cfg *providers.ProviderConfig) bool {
 	return !opencodePlainHTTP() && strings.HasPrefix(cfg.BaseURL, "https://") && !isRelayConfig(cfg)
 }
 
-// opencodeStealthHeaders builds the request headers the stealth client sends.
-// The direct replay reuses it so both attempts carry the same request.
 func opencodeStealthHeaders(cfg *providers.ProviderConfig, apiKey string, isStream bool) map[string]string {
 	headers := map[string]string{}
 	if !cfg.NoAuth {
@@ -401,7 +465,6 @@ func opencodeStealthHeaders(cfg *providers.ProviderConfig, apiKey string, isStre
 	return headers
 }
 
-// opencodePlainHTTP reports whether the stealth stack is turned off via environment variable.
 func opencodePlainHTTP() bool {
 	return os.Getenv("OPENCODE_PLAIN_HTTP") == "1"
 }

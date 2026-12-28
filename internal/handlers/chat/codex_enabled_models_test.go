@@ -41,7 +41,6 @@ func codexConnData(id, dataKey string, enabled []string, baseURL string) string 
 	return string(d)
 }
 
-// seedCodexConn inserts a codex connection pinned to the given enabledModels.
 func seedCodexConn(t *testing.T, database *sql.DB, id, dataKey string, enabled []string, baseURL string) {
 	t.Helper()
 	if _, err := database.Exec(`INSERT INTO providerConnections
@@ -52,8 +51,6 @@ func seedCodexConn(t *testing.T, database *sql.DB, id, dataKey string, enabled [
 	}
 }
 
-// clearSeededConns drops the rows setupChatTestDB preloads so a test sees only
-// what it seeds itself.
 func clearSeededConns(t *testing.T, database *sql.DB) {
 	t.Helper()
 	if _, err := database.Exec(`DELETE FROM providerConnections WHERE id IN ('conn-1','conn-2')`); err != nil {
@@ -154,7 +151,7 @@ func TestPinnedConnectionIneligible_CodexEnabledModels(t *testing.T) {
 			h, cleanup := setupHandlerForForward(t)
 			defer cleanup()
 
-			ineligible, reason := h.pinnedConnectionIneligible(tt.conn, nil, codexLuna)
+			ineligible, reason := h.pinnedConnectionIneligible(context.Background(), tt.conn, nil, codexLuna)
 			if ineligible != tt.wantIneligible {
 				t.Fatalf("ineligible = %v (%s), want %v", ineligible, reason, tt.wantIneligible)
 			}

@@ -52,9 +52,6 @@ func NewLoop(checker *Checker, config func() Config, accounts AccountSource) *Lo
 	return &Loop{checker: checker, config: config, accounts: accounts, now: time.Now, beijing: loc}
 }
 
-// Run blocks until ctx is cancelled. The first tick runs immediately on boot
-// so a claim missed while the gateway was down is recovered without waiting a
-// full interval.
 func (l *Loop) Run(ctx context.Context) {
 	if l == nil || l.checker == nil {
 		return
@@ -121,11 +118,11 @@ func (l *Loop) tick(ctx context.Context) {
 
 // RepoAccounts builds an account source from the stored provider connections.
 // Credentials stay in the database; only the bearer token is copied into the
-// request, and qoder/qoder-cn never share one another's credentials.
+// request, and qoder/qoder-cn/qoder-team never share one another's credentials.
 func RepoAccounts(repo *db.Repo) AccountSource {
 	return func(ctx context.Context) ([]Account, error) {
 		var out []Account
-		for _, provider := range []string{"qoder", "qoder-cn"} {
+		for _, provider := range []string{"qoder", "qoder-cn", "qoder-team"} {
 			conns, err := repo.GetProviderConnections(provider, true)
 			if err != nil {
 				return nil, fmt.Errorf("qodercheckin: list %s: %w", provider, err)
@@ -155,9 +152,6 @@ func connectionName(conn *models.ProviderConnection) string {
 	return conn.ID
 }
 
-// connectionToken picks the token the campaign endpoints accept. Device
-// tokens (accessToken) are the account's own; PAT accounts have only a job
-// token (apiKey after the exchange), which magpie also accepts for check-in.
 func connectionToken(conn *models.ProviderConnection) string {
 	var data map[string]any
 	if err := json.Unmarshal([]byte(conn.Data), &data); err != nil {
